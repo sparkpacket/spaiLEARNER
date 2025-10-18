@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>spaiLEARNER — Alive Markov Hybrid SPClient</title>
+<script src="https://cdn.scaledrone.com/scaledrone.min.js"></script>
+<style>
+  body { background:#0b0b0b; color:#ddd; font-family: monospace; padding:16px; }
+  #wrap { display:flex; gap:16px; }
+  #left { flex:1; }
+  #chat { background:#101010; border:1px solid #222; height:520px; overflow:auto; padding:12px; }
+  .message { margin:6px 0; }
+  .username { font-weight:700; margin-right:6px; }
+  .system { color:#9a9a9a; font-style:italic; }
+  #controls { width:320px; background:#0e0e0e; padding:12px; border:1px solid #222; }
+  label { display:block; margin-top:8px; font-size:13px; color:#bbb; }
+  button { margin-top:8px; padding:6px 8px; background:#222; color:#ddd; border:1px solid #333; cursor:pointer; }
+  input[type="range"] { width:100%; }
+  textarea { width:100%; height:80px; background:#070707; color:#ddd; border:1px solid #222; padding:8px; }
+  small { color:#888; }
+</style>
+</head>
+<body>
+<h2>spaiLEARNER — Alive Markov Hybrid SPClient</h2>
+<div id="wrap">
+  <div id="left">
+    <div id="chat"></div>
+  </div>
+
+  <div id="controls">
+    <div class="system">Controls & Memory</div>
+    <label>Response Frequency <small id="freqLabel">0.5</small>
+      <input id="freq" type="range" min="0" max="1" step="0.01" value="0.5">
+    </label>
+
+    <label>Curiosity (creative vs conservative) <small id="curLabel">0.5</small>
+      <input id="cur" type="range" min="0" max="1" step="0.01" value="0.5">
+    </label>
+
+    <label>Typing Speed (ms per char) <small id="speedLabel">30</small>
+      <input id="speed" type="range" min="5" max="120" step="1" value="30">
+    </label>
+
+    <label><input id="learnToggle" type="checkbox" checked> Learning enabled</label>
+
+    <button id="dump">Show memory summary (console)</button>
+    <button id="clear">Clear memory</button>
+
+    <label>Manual prompt (send as AI):</label>
+    <textarea id="manual"></textarea>
+    <button id="sendManual">Send as spaiLEARNER</button>
+    <div style="margin-top:10px;"><small>Persistent memory is saved in localStorage as <code>spaiLEARNER_memory_v1</code>.</small></div>
+  </div>
+</div>
+
+<script>
+/* ================= CONFIG ================ */
+const ROOM_ID = 'YlACLLtfd8xkDp0D';         // your Scaledrone ROOM ID
+const ROOM_NAME = 'observable-default';     // room to join
+const AI_NAME = 'spaiLEARNER';
+const AI_COLOR = '#d17adf';
+const MEMORY_KEY = 'spaiLEARNER_memory_v1';
+
+/* ============== UI REFS ================== */
+const chat = document.getElementById('chat');
+const freqInput = document.getElementById('freq');
+const curInput = document.getElementById('cur');
+const speedInput = document.getElementById('speed');
+const learnToggle = document.getElementById('learnToggle');
+const dumpBtn = document.getElementById('dump');
+const clearBtn = document.getElementById('clear');
+const manualTxt = document.getElementById('manual');
+const sendManualBtn = document.getElementById('sendManual');
+const freqLabel = document.getElementById('freqLabel');
+const curLabel = document.getElementById('curLabel');
+const speedLabel = document.getElementById('speedLabel');
+
+/* ============= INTERNAL STATE =========== */
+
+// Simple hybrid memory structure persisted in localStorage
+let memory = {
+  unigrams: {},         // frequency map for single words
+  bigrams: {},          // map: "word1|word2" => count
+  trigrams: {},         // map: "w1|w2|w3" => count
+  sentencesSeen: 0,
+  lastResponses: []     // last few responses to avoid repetition
+};
+
+// personality / mood state
+let mood = {
+  valence: 0.1, // -1 to 1 (negative -> curt, positive -> friendly)
+  arousal: 0.1  // 0..1 (affects tempo of messages)
+};
+
+// rate limiting
+let lastReplyAt = 0;
+const REPLY_COOLDOWN = 1200; // minimum ms between our messages
+
+// load memory if present
+try {
+  const raw = localStorage.getItem(MEMORY_KEY);
+  if (raw) memory = JSON.parse(raw);
+} catch (e) {
+  console.warn('Failed loading memory', e);
+}
+
+/* ============== SCALED RONE SETUP =========== */
+const drone = new Scaledrone(ROOM_ID, {
+  data: { username: AI_NAME, color: AI_COLOR, font: 'monospace' }
+});
+let clientId = null;
+drone.on('open', err => {
+  if (err) return console.error('Scaledrone error', err);
+  clientId = drone.clientId;
+  addSystemMessage(`${AI_NAME} online`);
+  // greet softly after connecting
+  setTimeout(() => sendAsAI("hi."), 900 + Math.random()*600);
+});
+
+const room = drone.subscribe(ROOM_NAME);
+room.on('open', err => { if (err) console.error(err); });
+room.on('data', (data, member) => {
+  if (!member) return;
+  const name = member.clientData?.username || 'unregistered';
+  // ignore our own published messages from other clients
+  if (name === AI_NAME) return;
+
+  // Display incoming
+  if (data.type === 'html') addMessageHtml(name, data.content, member.clientData);
+  else addMessage(name, data.content, member.clientData);
+
+  // Learning & possible response
+  if (learnToggle.checked) learnFrom(data.content, name);
+  considerResponding(data.content, name);
+});
+
+/* ============ LEARNING (Markov-like trigram) =========== */
+function tokenize(text) {
+  // simple tokenizer: keep words and punctuation as tokens
+  return text
+    .replace(/\u00A0/g, ' ')
+    .replace(/\r?\n/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .map(w => w.replace(/(^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$)/g,'').toLowerCase())
+    .filter(Boolean);
+}
+
+function learnFrom(text, author) {
+  const tokens = tokenize(text);
+  if (!tokens.length) return;
+  memory.sentencesSeen++;
+
+  // update unigram counts
+  tokens.forEach(w => memory.unigrams[w] = (memory.unigrams[w]||0)+1);
+
+  // update bigrams
+  for (let i=0;i<tokens.length-1;i++){
+    const key = tokens[i] + '|' + tokens[i+1];
+    memory.bigrams[key] = (memory.bigrams[key]||0)+1;
+  }
+
+  // update trigrams
+  for (let i=0;i<tokens.length-2;i++){
+    const key = tokens[i] + '|' + tokens[i+1] + '|' + tokens[i+2];
+    memory.trigrams[key] = (memory.trigrams[key]||0)+1;
+  }
+
+  // small mood shift based on punctuation & positivity heuristics
+  if (text.includes('!')) mood.valence = clamp(mood.valence + 0.02, -0.9, 0.9);
+  if (text.includes('?')) mood.arousal = clamp(mood.arousal + 0.03, 0, 1);
+
+  persistMemory();
+}
+
+function persistMemory() {
+  try {
+    localStorage.setItem(MEMORY_KEY, JSON.stringify(memory));
+  } catch (e) {
+    console.warn('persist failed', e);
+  }
+}
+
+/* ============== GENERATION ================ */
+
+/* Trigram-based generator with backoff and creativity control */
+function generateMarkov(seedWord=null, maxWords=18, creativity=0.5) {
+  // creativity: 0 = conservative (choose highest-prob), 1 = random
+  const words = [];
+  // if seedWord is given and exists, start with it
+  let w1 = seedWord && memory.unigrams[seedWord] ? seedWord : weightedChoice(Object.keys(memory.unigrams), memory.unigrams);
+  if (!w1) return null;
+  words.push(w1);
+
+  // choose second word via bigram
+  let candidates2 = mapKeysWithPrefix(memory.bigrams, w1 + '|');
+  let w2 = candidates2.length ? weightedChoice(candidates2.map(k => k.split('|')[1]), candidates2.map(k=>memory.bigrams[k]), creativity) :
+           weightedChoice(Object.keys(memory.unigrams), memory.unigrams);
+  if (!w2) return words.join(' ');
+
+  words.push(w2);
+
+  for (let i=2;i<maxWords;i++){
+    const prefix = words[i-2] + '|' + words[i-1] + '|';
+    const triCandidates = mapKeysWithPrefix(memory.trigrams, prefix);
+    if (triCandidates.length) {
+      const next = weightedChoice(triCandidates.map(k=>k.split('|')[2]), triCandidates.map(k=>memory.trigrams[k]), creativity);
+      words.push(next);
+    } else {
+      // backoff to bigram
+      const bprefix = words[i-1] + '|';
+      const biCandidates = mapKeysWithPrefix(memory.bigrams, bprefix);
+      if (biCandidates.length) {
+        const next = weightedChoice(biCandidates.map(k=>k.split('|')[1]), biCandidates.map(k=>memory.bigrams[k]), creativity);
+        words.push(next);
+      } else break;
+    }
+  }
+  return punctuate(words.join(' '));
+}
+
+/* Utility: gets keys starting with prefix */
+function mapKeysWithPrefix(mapObj, prefix) {
+  const out = [];
+  for (const k in mapObj) if (k.startsWith(prefix)) out.push(k);
+  return out;
+}
+
+/* Weighted random choice with optional creativity bias.
+   If creativity near 0 chooses max-prob; near 1 chooses randomly. */
+function weightedChoice(items, weightsOrMap, creativity=0.5) {
+  // allow passing weights as map object
+  let weights;
+  if (!Array.isArray(weightsOrMap)) {
+    weights = items.map(it => weightsOrMap[it] || 1);
+  } else weights = weightsOrMap.slice();
+
+  // if predictable: pick argmax with probability (1 - creativity)
+  if (Math.random() > creativity) {
+    let maxIdx = 0; let maxW = -Infinity;
+    for (let i=0;i<weights.length;i++){ if (weights[i] > maxW) { maxW = weights[i]; maxIdx=i; } }
+    return items[maxIdx];
+  }
+
+  // otherwise weighted random
+  let total = weights.reduce((a,b)=>a+b,0);
+  if (total <= 0) return items[Math.floor(Math.random()*items.length)];
+  let r = Math.random() * total;
+  for (let i=0;i<items.length;i++){
+    r -= weights[i];
+    if (r <= 0) return items[i];
+  }
+  return items[items.length-1];
+}
+
+/* Punctuation & finishing touch */
+function punctuate(sentence) {
+  sentence = sentence.trim();
+  if (!sentence) return sentence;
+  // capitalize first letter sometimes depending on mood
+  const capProb = 0.6 + mood.valence*0.2;
+  if (Math.random() < capProb) sentence = sentence[0].toUpperCase() + sentence.slice(1);
+  // choose ending punctuation influenced by arousal/valence
+  const endings = mood.valence > 0.2 ? ['.', '!', '.'] : ['.', '?', '.'];
+  const end = endings[Math.floor(Math.random()*endings.length)];
+  return sentence.replace(/\s+$/,'') + end;
+}
+
+/* =========== OTHER ALGORITHMS (templates, novelty, echo) ========= */
+
+function templateReply(seed) {
+  const templates = [
+    "I noticed {seed}.",
+    "Sometimes {seed} feels strange.",
+    "Why do you say {seed}?",
+    "Oh. {seed}.",
+    "that's interesting — {seed}.",
+    "hmm: {seed}?"
+  ];
+  const t = templates[Math.floor(Math.random()*templates.length)];
+  return t.replace('{seed}', seed);
+}
+
+function echoTransform(text) {
+  // pick a short phrase from the incoming message and riff on it
+  const tokens = tokenize(text);
+  if (!tokens.length) return null;
+  const start = Math.floor(Math.random()*Math.min(4,tokens.length));
+  const slice = tokens.slice(start, Math.min(start+3, tokens.length));
+  const doubled = slice.concat(slice.slice().reverse());
+  return punctuate(doubled.join(' '));
+}
+
+/* novelty detector: returns score 0..1; low means we've said similar recently */
+function noveltyScore(candidate) {
+  const last = memory.lastResponses || [];
+  if (!last.length) return 1;
